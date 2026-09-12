@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="AssetStudio.GEngine/AssetStudio.GEngine.csproj" />
+  <Project Path="GEngineAssetStudio/GEngineAssetStudio.csproj" />
+  <Project Path="GEngineAssetStudio.SmokeTests/GEngineAssetStudio.SmokeTests.csproj" />
+</Solution>

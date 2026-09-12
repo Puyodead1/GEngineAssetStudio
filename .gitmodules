@@ -1,0 +1,3 @@
+[submodule "AssetStudio.Core"]
+	path = AssetStudio.Core
+	url = https://github.com/Puyodead1/AssetStudio.Core
