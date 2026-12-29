@@ -1,4 +1,4 @@
-"""Convert shared G5/G6 LB02 resources to standardized asset formats."""
+"""Convert shared G5/G6/G7 resources to standardized asset formats."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from .errors import FormatError
 from .export_g3 import _decode_rgb555, _rgb332_palette, safe_name
 from .g5 import G5File, G5Resource, payload_slice
 from .g6 import G6File
+from .g7 import G7File
 from .glcgz2 import GLCGZ2File
 from .export_glcgz2 import transcode_glcgz2_movie
 from .glb import GLBBuilder
@@ -302,7 +303,7 @@ def _png_bytes(g5: G5File, resource: G5Resource) -> bytes:
 
 def collision_as_glb(g5: G5File, resource: G5Resource) -> bytes:
     """Export ResDataCol/ResDataGroundCol polygon geometry as binary glTF."""
-    if resource.subtype not in (7, 21):
+    if resource.subtype not in (7, 21, 24):
         raise ValueError("resource is not G5 collision data")
     metadata = resource.parsed
     block = g5.block_for(resource)
@@ -347,7 +348,18 @@ def collision_as_glb(g5: G5File, resource: G5Resource) -> bytes:
                 sphere_indices.extend((a, c, b, b, c, d))
         sphere_meshes.append((name, joint, sphere_positions, sphere_indices))
 
-    if resource.subtype == 21:
+    if resource.subtype == 24:  # G7 Bullet triangle mesh, in model space
+        translation, matrix = _matrix(metadata)
+        count, index_count = int(metadata["vertex_count"]), int(metadata["index_count"])
+        data = payload_slice(block, int(metadata["vertices_offset"]), count * 12, "collision vertices")
+        for vertex in struct.iter_unpack("<3f", data):
+            positions.append(tuple(sum(matrix[row][column] * vertex[column] for column in range(3)) + translation[row]
+                                   for row in range(3)))
+        data = payload_slice(block, int(metadata["indices_offset"]), index_count * 4, "collision indices")
+        indices.extend(struct.unpack(f"<{index_count}I", data))
+        if indices and max(indices) >= count:
+            raise FormatError(f"{g5.path}: collision {resource.name!r} index exceeds vertex count")
+    elif resource.subtype == 21:
         offset = metadata.get("triangles_offset")
         count = int(metadata["triangle_count"])
         if offset is None:
@@ -646,7 +658,7 @@ def export_g5(input_file: str | Path, output_directory: str | Path, *,
         item = manifest_items[(resource.block_index, resource.header_offset)]
         if resource.subtype == 20:
             displays.append(resource)
-        elif resource.subtype in (7, 21):
+        elif resource.subtype in (7, 21, 24) and not resource.parsed.get("unsupported_layout"):
             path = output / "collisions" / f"{stem}.glb"
             _write_bytes(path, collision_as_glb(g5, resource), force)
             item["exports"].append(path.relative_to(output).as_posix())
@@ -783,13 +795,13 @@ def link_g5_batch_materials(output_root: str | Path, *, force: bool = False) -> 
 
 
 def rebuild_g5_batch_glbs(output_root: str | Path) -> dict[str, int]:
-    """Rebuild G5/G6 GLBs with a corpus-wide texture hash catalogue."""
+    """Rebuild G5/G6/G7 GLBs with a corpus-wide texture hash catalogue."""
     root = Path(output_root)
     loaded: list[tuple[Path, dict[str, Any]]] = []
     texture_catalog: dict[int, Path] = {}
     for manifest_path in sorted(root.rglob("manifest.json")):
         manifest = json.loads(manifest_path.read_text("utf-8"))
-        if int(manifest.get("engine_generation", 0)) not in {5, 6}:
+        if int(manifest.get("engine_generation", 0)) not in {5, 6, 7}:
             continue
         loaded.append((manifest_path, manifest))
         for block in manifest.get("blocks", []):
@@ -805,7 +817,7 @@ def rebuild_g5_batch_glbs(output_root: str | Path) -> dict[str, int]:
     rebuilt = meshes = 0
     for manifest_path, manifest in loaded:
         source = Path(manifest["path"])
-        game = (G6File if int(manifest.get("engine_generation", 0)) == 6 else G5File).open(source)
+        game = {6: G6File, 7: G7File}.get(int(manifest["engine_generation"]), G5File).open(source)
         displays = list(game.resources(20))
         if not displays:
             continue

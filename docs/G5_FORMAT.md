@@ -288,6 +288,18 @@ Rotation channel values are radians. Key flags are:
 | `0x0200` | Linear interpolation |
 | `0x0400` | Angular              |
 
+The payload does not contain a separate target pointer. In observed containers,
+a top-level animation resource commonly targets the display resource with the
+same name. When animations are children of a group, the group name identifies
+the clip and each child animation name identifies its display or skeleton-joint
+channel.
+
+For preview reconstruction, the toolkit treats top-level tracks as independent
+when they target different displays. If a display has exactly one same-name
+track, that track's first key becomes the display's base transform. Evaluating
+another track leaves this base transform on the inactive display. This is a
+corpus-derived reconstruction policy, not an additional serialized field.
+
 ### Subtype 5: `skeleton`
 
 The fixed header is 72 bytes (`0x48`):
@@ -685,6 +697,34 @@ and alpha 7. Each Display5 resource owns eight texture slots. Slot `i` combines
 `texture_hash[i]` with `tex_info[i]`; there is no material index in a face
 record and no container-wide texture selection.
 
+Texture hashes are not necessarily resolved within the same container.
+Observed asset sets place a Display5 resource in one container and one or more
+of its images in sibling containers. Resolve slots by the stored 32-bit hash
+across the relevant asset set; a missing local match alone does not make the
+display or texture slot invalid. Filenames do not reliably identify the owning
+container.
+
+A texture slot belongs to the complete Display5 resource. Neither the main
+index buffer nor a face record contains a material selector. Consequently, a
+single Display5 can contain geometry associated with different skeleton-joint
+name families while declaring only one named texture. This does not prove that
+an undeclared texture belongs to the remaining geometry; a parser must not
+invent that association. A viewer may partition the preview using skin weights
+when a texture name uniquely identifies one joint-name family, but that is a
+reconstruction policy rather than serialized material data.
+
+Some asset sets use containers named `*_color_variation.g5` or
+`*_color_variations.g5` as material swatch carriers. This suffix is a naming
+convention, not a serialized Display5 link. Each swatch is a small Display5 whose
+resource name labels the appearance, whose diffuse slot selects the replacement,
+and whose secondary slot commonly repeats the model's normal-map hash. A shared
+secondary hash confirms a candidate only when the carrier filename or swatch name
+also identifies the source filename or Display5 name. Auxiliary maps are reused by
+unrelated displays and cannot establish identity by themselves. A multi-swatch
+carrier may repeat the default diffuse hash; an exact same-name sibling container
+can hold the replacement texture, but that relationship is also a naming convention
+and must be confirmed against the serialized secondary slots.
+
 Each face record is 36 bytes (`0x24`):
 
 | Offset | Type     | Field                                  |
@@ -705,10 +745,10 @@ Each mesh record is 276 bytes (`0x114`):
 | `0x88` | `u32`      | Mesh flags                             |
 | `0x8C` | `u32`      | Face count                             |
 | `0x90` | `u32`      | Index count                            |
-| `0x94` | `rel32`    | First index in the main index buffer   |
-| `0x98` | `rel32`    | First face in the main face array      |
+| `0x94` | `i32`      | Byte offset in the parent index buffer  |
+| `0x98` | `i32`      | Byte offset in the parent face buffer   |
 | `0x9C` | `u32`      | Vertex count                           |
-| `0xA0` | `rel32`    | First vertex in the main vertex buffer |
+| `0xA0` | `i32`      | Byte offset in the parent vertex buffer |
 | `0xA4` | `f32[4]`   | Culling sphere                         |
 | `0xB4` | `f32[3]`   | Camera-space sort point                |
 | `0xC0` | `f32[3]`   | Translation                            |
@@ -719,6 +759,15 @@ Each mesh record is 276 bytes (`0x114`):
 The mesh record does not tag the 12-float matrix order or define how that
 matrix relates to its translation, rotation, and scale fields. Keep both forms
 as raw transform data unless those semantics are supplied independently.
+
+The three embedded fields are offsets into the buffers owned by the parent
+Display5; they are not self-relative addresses. Divide the index offset by four
+to obtain the first `u32` index and divide the vertex offset by the parent vertex
+stride to obtain the mesh's base vertex. Indices are local to that mesh's vertex
+range in observed files. Applying the mesh translation, rotation, and scale to
+that range before the Display5 transform reconstructs repeated environment
+geometry. Treating the complete index buffer as one global index range connects
+unrelated meshes and produces long, invalid triangles.
 
 The declared sizes must satisfy:
 

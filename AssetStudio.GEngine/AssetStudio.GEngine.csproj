@@ -5,5 +5,9 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RootNamespace>AssetStudio.GEngine</RootNamespace>
+    <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\core\AssetStudio.Core\AssetStudio.Core.csproj" />
+  </ItemGroup>
 </Project>

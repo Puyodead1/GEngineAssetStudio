@@ -11,14 +11,13 @@ and `.svn`, and exporters do not replace existing output unless `--force` is sup
 
 | Path | Purpose |
 |---|---|
-| `gengine/` | Python readers, decoders, and exporters |
-| `gtool.py` | Command-line interface for every supported generation |
-| `AssetStudio.Core/` | Reusable, format-neutral .NET asset studio |
-| `AssetStudio.GEngine/` | Native C# G3/G5/G6/GLCGZ2 plugin |
+| `gengine/` | Python readers, decoders, exporters, and command-line interface |
+| `core/AssetStudio.Core/` | Reusable, format-neutral .NET asset studio |
+| `AssetStudio.GEngine/` | Native C# G3/G5/G6/G7/GLCGZ2 plugin |
 | `GEngineAssetStudio/` | Thin Windows host for the G Engine plugin |
 | `GEngineAssetStudio.SmokeTests/` | Asset Studio smoke tests |
-| `tests/` | Python unit and corpus tests |
 | `docs/` | Binary format documentation |
+| `.github/workflows/` | GitHub Actions build |
 
 ## Supported formats
 
@@ -27,10 +26,13 @@ and `.svn`, and exporters do not replace existing output unless `--force` is sup
 | `.g3` / `LB01` | Resources, textures, models, scenes, animation data, cameras, fonts, and embedded media |
 | `.g5` / `LB02` | Resources, textures, indexed models, skins, animations, collisions, cameras, fonts, and embedded media |
 | `.g6` / `LB02` | G5-compatible resources plus generation-specific compact animation data |
+| `.g7` | The 64-bit flat archive: textures, models, skins, animations, cameras, fonts, video, and Bullet collision |
+| scene `.xml` | Multi-container world composition using the scene resource list |
 | `.glcgz2` | Indexed BC3 video reconstruction and direct FFmpeg transcoding |
 
 Format details are documented in [G3_FORMAT.md](docs/G3_FORMAT.md),
-[G5_FORMAT.md](docs/G5_FORMAT.md), [G6_FORMAT.md](docs/G6_FORMAT.md), and
+[G5_FORMAT.md](docs/G5_FORMAT.md), [G6_FORMAT.md](docs/G6_FORMAT.md),
+[G7_FORMAT.md](docs/G7_FORMAT.md), and
 [GLCGZ2_FORMAT.md](docs/GLCGZ2_FORMAT.md).
 
 ## Requirements
@@ -38,36 +40,39 @@ Format details are documented in [G3_FORMAT.md](docs/G3_FORMAT.md),
 - Python 3.10 or newer
 - Pillow for PNG output
 - FFmpeg only when transcoding video
-- .NET 8 SDK when building Asset Studio; Python is not required to run it
+- .NET SDK 9.0.200 or newer to build Asset Studio, which older SDKs cannot do from the
+  `.slnx` solution
+- .NET 8 Desktop Runtime to run Asset Studio; Python is not required
 
 Install the Python dependency with:
 
 ```powershell
-python -m pip install -r requirements.txt
+python -m pip install Pillow
 ```
 
 ## Command line
 
-`gtool.py` identifies G3 and GLCGZ2 from their signatures. G5 and G6 share an
+The `gengine` package identifies G3 and GLCGZ2 from their signatures. G5 and G6 share an
 `LB02` signature, so their `.g5` or `.g6` suffix selects the generation-specific
-animation layout.
+animation layout. G7 has no signature and is recognized by the structure of its table
+of contents.
 
 ```powershell
-python gtool.py info asset.g5
-python gtool.py verify path\to\assets
-python gtool.py extract asset.g6 output\asset
-python gtool.py batch path\to\assets output\all
-python gtool.py video movie.glcgz2 output\movie.mkv
+python -m gengine info asset.g5
+python -m gengine verify path\to\assets
+python -m gengine extract asset.g6 output\asset
+python -m gengine batch path\to\assets output\all
+python -m gengine video movie.glcgz2 output\movie.mkv
 ```
 
 The `video` command streams decoded frames to FFmpeg without storing a raw frame
-sequence. Run `python gtool.py --help` or `python gtool.py COMMAND --help` for
-the complete options.
+sequence. Run `python -m gengine --help` or `python -m gengine COMMAND --help`
+for the complete options.
 
 ## Python API
 
 ```python
-from gengine import G3File, G5File, G6File, GLCGZ2File, open_asset
+from gengine import G3File, G5File, G6File, G7File, GLCGZ2File, open_asset
 
 asset = open_asset("model.g5")
 for resource in asset.resources():
@@ -86,15 +91,32 @@ Generation-specific readers and export helpers are available from modules under
 Asset Studio opens individual assets or indexes a directory, previews supported
 models, scenes, animations, textures, audio, and video, and exports standardized
 assets. Its parsers and converters run natively in C# and do not invoke the Python CLI.
-Its build and usage instructions are in
-[GEngineAssetStudio/README.md](GEngineAssetStudio/README.md).
+Scene XML files appear under **Worlds & Scenes**. Opening one assembles its startup
+resources into a single world while preserving demand-loaded resources as inactive
+entries in the asset tree.
+The reusable application/plugin boundary is documented in
+[ASSET_STUDIO_ARCHITECTURE.md](docs/ASSET_STUDIO_ARCHITECTURE.md).
 
-## Tests
+## Building and testing
+
+`core` is a Git submodule. Clone with `--recurse-submodules`, or fetch it afterwards:
 
 ```powershell
-python -m unittest discover -s tests -t . -v
-dotnet build GEngineAssetStudio.slnx -c Release
+git submodule update --init core
 ```
 
-Corpus tests skip automatically when their external fixture directories are not
-available. Tests and discovery code do not inspect archives.
+Then build the solution:
+
+```powershell
+dotnet build GEngineAssetStudio.slnx -c Release -p:Platform=x64
+```
+
+The smoke-test program checks G7 with a synthetic container, or decodes a whole folder:
+
+```powershell
+dotnet run --project GEngineAssetStudio.SmokeTests -c Release -- --g7-container
+dotnet run --project GEngineAssetStudio.SmokeTests -c Release -- --scan-g7 path\to\data\g7
+```
+
+GitHub Actions builds every push to `main` and every pull request, runs the smoke tests
+that need no game files, and uploads the app as the `GEngineAssetStudio-win-x64` artifact.

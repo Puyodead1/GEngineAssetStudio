@@ -100,9 +100,13 @@ public sealed class NativeGlcgz2Movie : IRawVideoSource
         for (var index = decodeIndex; index < selectedEnd; index++)
         {
             var record = records[index];
-            var logical = Inflate(record);
-            if (record.Full)
+            if (record.PayloadSize == 0 && current is not null)
             {
+                // The engine skips zero-sized records: the previous picture is kept.
+            }
+            else if (record.Full)
+            {
+                var logical = Inflate(record);
                 if (logical.Length != TextureSize)
                     throw new InvalidDataException($"{Source}: full frame {index + 1} has the wrong size.");
                 current = logical;
@@ -110,7 +114,7 @@ public sealed class NativeGlcgz2Movie : IRawVideoSource
             else
             {
                 if (current is null) throw new InvalidDataException($"{Source}: delta frame precedes a keyframe.");
-                ApplyDelta(current, logical, index + 1);
+                ApplyDelta(current, Inflate(record), index + 1);
             }
 
             if (index + 1 >= start)
@@ -207,30 +211,39 @@ public sealed class NativeGlcgz2Movie : IRawVideoSource
         using var inflater = new ZLibStream(source, CompressionMode.Decompress);
         using var output = new MemoryStream();
         inflater.CopyTo(output);
-        var maximum = checked(TextureSize + ((Width + 3) / 4 * ((Height + 3) / 4) + 7) / 8);
+        var maximum = checked(TextureSize + ((TextureSize + DeltaUnitSize - 1) / DeltaUnitSize + 7) / 8);
         if (output.Length > maximum)
             throw new InvalidDataException($"{Source}: a frame inflates beyond its maximum size.");
         return output.ToArray();
     }
 
+    /// <summary>
+    /// Block comparison works on fixed 16-byte units of the texture, whatever the
+    /// BC format: one BC3 block, or two consecutive BC1 blocks. Treating each mask
+    /// bit as one 8-byte BC1 block misreads every BC1 delta.
+    /// </summary>
+    private const int DeltaUnitSize = 16;
+
     private void ApplyDelta(byte[] current, byte[] delta, int frame)
     {
-        var blockCount = checked((Width + 3) / 4 * ((Height + 3) / 4));
+        var unitCount = (TextureSize + DeltaUnitSize - 1) / DeltaUnitSize;
         var pointer = 0;
-        var block = 0;
-        while (block < blockCount && pointer < delta.Length)
+        var unit = 0;
+        while (unit < unitCount && pointer < delta.Length)
         {
             var mask = delta[pointer++];
-            var validBits = (1 << Math.Min(8, blockCount - block)) - 1;
+            var validBits = (1 << Math.Min(8, unitCount - unit)) - 1;
             if ((mask & ~validBits) != 0)
                 throw new InvalidDataException($"{Source}: frame {frame} sets bits outside the final delta group.");
-            for (var bit = 0; bit < 8 && block < blockCount; bit++, block++)
+            for (var bit = 0; bit < 8 && unit < unitCount; bit++, unit++)
                 if ((mask & (1 << bit)) != 0)
                 {
-                    if (pointer + BlockSize > delta.Length)
-                        throw new InvalidDataException($"{Source}: frame {frame} ends inside a BC block.");
-                    delta.AsSpan(pointer, BlockSize).CopyTo(current.AsSpan(block * BlockSize, BlockSize));
-                    pointer += BlockSize;
+                    var offset = unit * DeltaUnitSize;
+                    var size = Math.Min(DeltaUnitSize, TextureSize - offset);
+                    if (pointer + size > delta.Length)
+                        throw new InvalidDataException($"{Source}: frame {frame} ends inside a delta unit.");
+                    delta.AsSpan(pointer, size).CopyTo(current.AsSpan(offset, size));
+                    pointer += size;
                 }
         }
 

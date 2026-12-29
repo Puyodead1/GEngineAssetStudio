@@ -377,6 +377,17 @@ Rotation channel values are radians. Key flags are:
 | `0x0200` | Linear interpolation |
 | `0x0400` | Angular              |
 
+The payload has no separate target pointer. In observed containers, a top-level
+animation resource commonly targets the display resource with the same name.
+For grouped animations, the group name identifies the clip and each child
+animation name identifies its display or skeleton-joint channel.
+
+For preview reconstruction, the toolkit treats top-level tracks as independent
+when they target different displays. If a display has exactly one same-name
+track, that track's first key becomes the display's base transform. Evaluating
+another track leaves this base transform on the inactive display. This is a
+corpus-derived reconstruction policy, not an additional serialized field.
+
 ### Subtype 8: `skeleton`
 
 The fixed header is 44 bytes (`0x2C`):

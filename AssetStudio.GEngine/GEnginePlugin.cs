@@ -1,5 +1,3 @@
-using AssetStudio;
-
 namespace AssetStudio.GEngine;
 
 public sealed class GEnginePlugin : IAssetStudioPlugin

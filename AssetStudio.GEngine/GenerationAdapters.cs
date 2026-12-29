@@ -13,7 +13,16 @@ public sealed record AdapterDecodeResult(
     WorldScene? CollisionWorld,
     SkeletonRig? Skeleton,
     IReadOnlyList<AnimationClip> Animations,
-    IReadOnlyList<DecodedTextureAsset> Images);
+    IReadOnlyList<DecodedTextureAsset> Images,
+    IReadOnlyList<EmbeddedVideo>? Videos = null,
+    IReadOnlyList<FontAtlas>? Fonts = null);
+
+/// <summary>A video stream stored inside a container: GLCGZ2 or Ogg bytes.</summary>
+public sealed record EmbeddedVideo(string Name, byte[] Data)
+{
+    public bool IsGlcgz2 => Data.AsSpan().StartsWith("GLCGZ"u8);
+    public bool IsOgg => Data.AsSpan().StartsWith("OggS"u8);
+}
 
 public interface IGEngineGenerationAdapter
 {
@@ -29,7 +38,8 @@ public sealed class GenerationAdapterRegistry
     [
         new NativeGenerationAdapter("g3", "G3", ".g3", "LB01", 3),
         new NativeGenerationAdapter("g5", "G5", ".g5", "LB02", 5),
-        new NativeGenerationAdapter("g6", "G6", ".g6", "LB02", 6)
+        new NativeGenerationAdapter("g6", "G6", ".g6", "LB02", 6),
+        new NativeGenerationAdapter("g7", "G7", ".g7", null, 7)
     ];
 
     public IReadOnlyList<IGEngineGenerationAdapter> Adapters => adapters;
@@ -72,7 +82,7 @@ internal sealed class NativeGenerationAdapter(
     string id,
     string displayName,
     string extension,
-    string magic,
+    string? magic,
     int generation) : IGEngineGenerationAdapter
 {
     public string Id => id;
@@ -84,7 +94,10 @@ internal sealed class NativeGenerationAdapter(
         if (actualExtension.Equals(extension, StringComparison.OrdinalIgnoreCase)) return true;
         if (actualExtension.Equals(".g3", StringComparison.OrdinalIgnoreCase)
             || actualExtension.Equals(".g5", StringComparison.OrdinalIgnoreCase)
-            || actualExtension.Equals(".g6", StringComparison.OrdinalIgnoreCase)) return false;
+            || actualExtension.Equals(".g6", StringComparison.OrdinalIgnoreCase)
+            || actualExtension.Equals(".g7", StringComparison.OrdinalIgnoreCase)) return false;
+        // G7 has no magic; its table of contents is recognizable by structure.
+        if (magic is null) return G7Format.LooksLikeHeader(header);
         return Encoding.ASCII.GetString(header[..Math.Min(header.Length, 4)]).Equals(magic, StringComparison.Ordinal);
     }
 
@@ -96,7 +109,7 @@ internal sealed class NativeGenerationAdapter(
         var info = new FileInfo(path);
         var ffmpeg = MediaToolchain.FFmpegPath;
         var signature =
-            $"{Path.GetFullPath(path)}|{info.Length}|{info.LastWriteTimeUtc.Ticks}|{ffmpeg ?? "no-ffmpeg"}|studio-native-v4-memory-textures";
+            $"{Path.GetFullPath(path)}|{info.Length}|{info.LastWriteTimeUtc.Ticks}|{ffmpeg ?? "no-ffmpeg"}|studio-native-v8-video-names";
         var refreshCache = !File.Exists(manifest) || !File.Exists(stamp) || File.ReadAllText(stamp) != signature;
         if (refreshCache)
         {

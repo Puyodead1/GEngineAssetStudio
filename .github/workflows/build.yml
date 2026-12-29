@@ -1,0 +1,49 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      # The .slnx solution needs SDK 9.0.200 or later; the tests run on the .NET 8 runtime.
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Build
+        run: dotnet build GEngineAssetStudio.slnx -c Release -p:Platform=x64
+
+      # These tests build their own data, so no game files are needed.
+      - name: Test G7 container
+        run: dotnet run --project GEngineAssetStudio.SmokeTests -c Release -p:Platform=x64 --no-build -- --g7-container
+
+      - name: Test G3 collision
+        run: dotnet run --project GEngineAssetStudio.SmokeTests -c Release -p:Platform=x64 --no-build -- --g3-xyzr-collision
+
+      - name: Publish
+        run: dotnet publish GEngineAssetStudio -c Release -p:Platform=x64 -r win-x64 --self-contained false -p:PublishSingleFile=true -o publish
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: GEngineAssetStudio-win-x64
+          path: publish
+          if-no-files-found: error

@@ -32,6 +32,7 @@ internal sealed class NativeContainer
 
     public static NativeContainer Open(string path, int generation)
     {
+        if (generation == 7) return G7Format.Open(path);
         var bytes = File.ReadAllBytes(path);
         if (bytes.Length < 128) throw new InvalidDataException($"{path}: truncated G Engine header.");
         var header = FixedString(bytes.AsSpan(0, 128));
@@ -50,8 +51,10 @@ internal sealed class NativeContainer
             var payloadSize = checked((int)U32(bytes, cursor + 16));
             var payloadStart = cursor + 20;
             var tail = checked(payloadStart + payloadSize);
-            var openEnded = generation == 6 && payloadSize == 0 && FixedString(bytes.AsSpan(cursor + 4, 8)) == "tmp"
-                            && payloadStart < bytes.Length &&
+            // Some LB02 writers leave the final pool open-ended (seen on tmp and
+            // wave pools). A zero-sized block is only closed when the next word is
+            // the normal tail marker; otherwise the bytes through EOF are its payload.
+            var openEnded = generation >= 5 && payloadSize == 0 && payloadStart < bytes.Length &&
                             (payloadStart + 4 > bytes.Length || U32(bytes, payloadStart) != magic);
             if (openEnded)
             {
@@ -262,12 +265,16 @@ internal sealed class NativeContainer
                 resource.Data["rgb"] = view.Floats(at + 28, 3);
                 break;
             case 14:
-                resource.Collision = new NativeCollision(view.Byte(at + 1), view.Rel32(at + 8), view.Rel32(at + 12));
-                resource.Data["flags"] = view.Byte(at);
+            {
+                var flags = view.Byte(at);
+                resource.Collision = new NativeCollision(flags, view.Byte(at + 1), view.Rel32(at + 8),
+                    view.Rel32(at + 12), ReadCollisionTransform(view, at, flags));
+                resource.Data["flags"] = flags;
                 resource.Data["collision_type"] = resource.Collision.Type;
                 resource.Data["blocks_offset"] = resource.Collision.BlocksOffset;
                 resource.Data["polygons_offset"] = resource.Collision.PolygonsOffset;
                 break;
+            }
             case 17:
                 resource.Data["flags"] = view.U16(at);
                 resource.Data["ascii_first"] = view.U16(at + 4);
@@ -304,20 +311,10 @@ internal sealed class NativeContainer
                 break;
             }
             case 3:
-                resource.Data["mode"] = view.U16(at);
-                resource.Data["orthographic"] = (view.U16(at) & 1) != 0;
-                resource.Data["rotation"] = view.Floats(at + 4, 3);
-                resource.Data["translation"] = view.Floats(at + 16, 3);
-                resource.Data["scale"] = view.Floats(at + 28, 3);
-                resource.Data["fov"] = view.F32(at + 40);
-                resource.Data["ortho_width"] = view.F32(at + 44);
-                resource.Data["clip_near"] = view.F32(at + 48);
-                resource.Data["clip_far"] = view.F32(at + 52);
-                resource.Data["aspect_ratio"] = view.F32(at + 56);
-                resource.Data["focal_length"] = view.F32(at + 60);
+                AddCameraData(resource, view, at);
                 break;
             case 4: ParseAnimation(resource, at, compactAnimation, false); break;
-            case 5: ParseG5Skeleton(resource, at, view); break;
+            case 5: ParseG5Skeleton(resource, at, view, view.Rel32(at + 68)); break;
             case 6:
                 resource.Data["light_type"] = view.Byte(at);
                 resource.Data["flags"] = view.Byte(at + 1);
@@ -326,19 +323,21 @@ internal sealed class NativeContainer
                 resource.Data["rgb"] = view.Floats(at + 28, 3);
                 break;
             case 7:
-                resource.Collision = new NativeCollision(view.Byte(at + 1), view.Rel32(at + 8), view.Rel32(at + 12));
-                resource.Data["flags"] = view.Byte(at);
+            {
+                var flags = view.Byte(at);
+                resource.Collision = new NativeCollision(flags, view.Byte(at + 1), view.Rel32(at + 8),
+                    view.Rel32(at + 12), ReadCollisionTransform(view, at, flags));
+                resource.Data["flags"] = flags;
                 resource.Data["collision_type"] = resource.Collision.Type;
                 resource.Data["blocks_offset"] = resource.Collision.BlocksOffset;
                 resource.Data["polygons_offset"] = resource.Collision.PolygonsOffset;
                 break;
+            }
             case 8:
-                resource.Data["flags"] = view.U16(at);
                 resource.Data["ascii_first"] = view.U16(at + 4);
-                resource.Data["character_count"] = view.U16(at + 6);
-                resource.Data["texture_hash"] = view.U32(at + 8);
-                resource.Data["space_width"] = view.F32(at + 16);
-                resource.Data["height"] = view.F32(at + 28);
+                SetFont(resource, new NativeFont(view.U16(at), view.U32(at + 8), view.F32(at + 16), view.F32(at + 20),
+                    view.F32(at + 24), view.F32(at + 28), view.F32(at + 32), view.F32(at + 36),
+                    ReadGlyphs(view, view.Rel32(at + 40), view.U16(at + 6))));
                 break;
             case 9:
             {
@@ -363,8 +362,23 @@ internal sealed class NativeContainer
                 var size = checked((int)view.U32(at + 72));
                 var pixels = view.Rel32(at + 144, false)!.Value;
                 view.Require(pixels, size, "mipmap pixels");
+                // Per level: u16 widths[16] at +4, u16 heights[16] at +36, u32 byte sizes[16]
+                // at +72; the levels follow each other from the pixel pointer.
+                var levels = new List<NativeMipLevel>(count);
+                var levelOffset = pixels;
+                for (var level = 0; level < count; level++)
+                {
+                    var levelWidth = view.U16(at + 4 + level * 2);
+                    var levelHeight = view.U16(at + 36 + level * 2);
+                    var levelSize = checked((int)view.U32(at + 72 + level * 4));
+                    if (levelWidth == 0 || levelHeight == 0 || levelSize <= 0 ||
+                        levelOffset + levelSize > resource.Block.Payload.Length) break;
+                    levels.Add(new NativeMipLevel(levelWidth, levelHeight, levelOffset, levelSize));
+                    levelOffset += levelSize;
+                }
+
                 resource.Image = new NativeImage(view.U16(at), view.U16(at + 4), view.U16(at + 36), view.U32(at + 136),
-                    pixels, size, count);
+                    pixels, size, count, levels);
                 AddImageData(resource);
                 resource.Data["level_count"] = count;
                 break;
@@ -374,7 +388,7 @@ internal sealed class NativeContainer
             {
                 var triangles = checked((int)view.U32(at + 28));
                 var offset = view.Rel32(at + 32);
-                resource.Collision = new NativeCollision(2, null, offset, triangles);
+                resource.Collision = new NativeCollision((int)view.U32(at), 2, null, offset, [], triangles);
                 resource.Data["flags"] = view.U32(at);
                 resource.Data["minimum"] = view.Floats(at + 4, 3);
                 resource.Data["maximum"] = view.Floats(at + 16, 3);
@@ -385,9 +399,10 @@ internal sealed class NativeContainer
         }
     }
 
-    private static void ParseAnimation(NativeResource resource, int at, bool compact, bool g3)
+    internal static void ParseAnimation(NativeResource resource, int at, bool compact, bool g3,
+        NativeView? bounded = null)
     {
-        var view = new NativeView(resource.Block.Payload, $"animation {resource.Name}");
+        var view = bounded ?? new NativeView(resource.Block.Payload, $"animation {resource.Name}");
         var flags = view.U16(at);
         var count = view.U16(at + 2);
         var first = view.F32(at + 4);
@@ -444,12 +459,11 @@ internal sealed class NativeContainer
         AddSkeletonData(resource);
     }
 
-    private static void ParseG5Skeleton(NativeResource resource, int at, NativeView view)
+    internal static void ParseG5Skeleton(NativeResource resource, int at, NativeView view, int? jointsAt)
     {
         var flags = view.U16(at);
         var count = view.U16(at + 2);
         var geometry = view.String(at + 4, 64);
-        var jointsAt = view.Rel32(at + 68);
         var joints = new List<NativeJoint>(count);
         if (jointsAt is int start)
             for (var index = 0; index < count; index++)
@@ -467,17 +481,36 @@ internal sealed class NativeContainer
     private static void ParseDisplay5(NativeResource resource, int at, NativeView view)
     {
         view.Require(at, 556, "display5");
-        var descriptors = new Dictionary<string, NativeAttribute>(StringComparer.OrdinalIgnoreCase);
-        var names = new List<string> { "vertices" };
-        names.AddRange(Enumerable.Range(0, 8).Select(index => $"uv{index}"));
-        names.AddRange(["vertex_colors", "normals", "tangents", "joint_indices", "joint_weights"]);
-        names.AddRange(Enumerable.Range(0, 8).Select(index => $"vertex_data{index}"));
-        for (var index = 0; index < names.Count; index++)
-            descriptors[names[index]] =
-                new NativeAttribute(view.U32(at + 228 + index * 8), view.U32(at + 232 + index * 8));
+        var descriptors = ReadAttributes(view, at + 228);
         var textureHashes = Enumerable.Range(0, 8).Select(index => view.U32(at + 404 + index * 4)).ToArray();
         var textureTypes = Enumerable.Range(0, 8).Select(index => view.U16(at + 508 + index * 4)).ToArray();
         var counts = Enumerable.Range(0, 8).Select(index => view.U32(at + 196 + index * 4)).ToArray();
+        var meshCount = view.U32(at + 544);
+        var meshesSize = view.U32(at + 548);
+        var meshesAt = view.Rel32(at + 552);
+        var meshes = new List<NativeDisplayMesh>();
+        const int meshSize = 276;
+        if (meshCount > 0)
+        {
+            if (meshesAt is not int meshStart)
+                throw new InvalidDataException(
+                    $"Display {resource.Name} declares {meshCount} meshes without a mesh table.");
+            if (meshCount > int.MaxValue / meshSize || meshesSize < meshCount * meshSize)
+                throw new InvalidDataException($"Display {resource.Name} has an invalid mesh table size.");
+            view.Require(meshStart, checked((int)(meshCount * meshSize)), "display mesh table");
+            for (var index = 0; index < meshCount; index++)
+            {
+                var mesh = checked(meshStart + index * meshSize);
+                meshes.Add(new NativeDisplayMesh(
+                    view.String(mesh, 64), view.String(mesh + 64, 64), view.I32(mesh + 128),
+                    view.U32(mesh + 132), view.U32(mesh + 136), view.U32(mesh + 140), view.U32(mesh + 144),
+                    view.I32(mesh + 148), view.I32(mesh + 152), view.U32(mesh + 156),
+                    view.I32(mesh + 160), view.Floats(mesh + 164, 4), view.Floats(mesh + 180, 3),
+                    view.Floats(mesh + 192, 3), view.Floats(mesh + 204, 3), view.Floats(mesh + 216, 3),
+                    view.Floats(mesh + 228, 12)));
+            }
+        }
+
         resource.Display = new NativeDisplay
         {
             DataOffset = view.Rel32(at + 136), IndicesOffset = view.Rel32(at + 140),
@@ -485,31 +518,120 @@ internal sealed class NativeContainer
             CullSphere = view.Floats(at + 180, 4), DataFields = counts[0], Stride = counts[1], FaceCount = counts[2],
             IndexCount = counts[3], VertexCount = counts[4],
             IndicesSize = counts[5], DataSize = counts[6], FacesSize = counts[7], Attributes = descriptors,
-            TextureHashes = textureHashes, TextureTypes = textureTypes
+            TextureHashes = textureHashes, TextureTypes = textureTypes, Meshes = meshes
         };
-        if (resource.Display.DataOffset is int data)
-            view.Require(data, checked((int)resource.Display.DataSize), "display vertex data");
-        if (resource.Display.IndicesOffset is int indices)
-            view.Require(indices, checked((int)resource.Display.IndicesSize), "display indices");
+        resource.Data["meshes_size"] = meshesSize;
+        AddDisplayData(resource, view, at, at + 508);
+    }
+
+    internal static void AddDisplayData(NativeResource resource, NativeView view, int at, int textureInfoAt)
+    {
+        var display = resource.Display!;
+        if (display.DataOffset is int data)
+            view.Require(data, checked((int)display.DataSize), "display vertex data");
+        if (display.IndicesOffset is int indices)
+            view.Require(indices, checked((int)display.IndicesSize), "display indices");
         resource.Data["name"] = view.String(at, 64);
         resource.Data["parent"] = view.String(at + 64, 64);
-        resource.Data["translation"] = resource.Display.Transform[..3];
-        resource.Data["rotation"] = resource.Display.Transform[3..6];
-        resource.Data["scale"] = resource.Display.Transform[6..9];
-        resource.Data["cull_sphere"] = resource.Display.CullSphere;
-        resource.Data["data_stride"] = resource.Display.Stride;
-        resource.Data["face_count"] = resource.Display.FaceCount;
-        resource.Data["index_count"] = resource.Display.IndexCount;
-        resource.Data["vertex_count"] = resource.Display.VertexCount;
-        resource.Data["texture_hashes"] = textureHashes;
-        resource.Data["texture_info"] = textureTypes.Select((type, index) => new Dictionary<string, object?>
-            { ["type"] = type, ["layer"] = view.U16(at + 510 + index * 4) }).ToArray();
-        resource.Data["attributes"] = descriptors.ToDictionary(pair => pair.Key,
+        resource.Data["translation"] = display.Transform[..3];
+        resource.Data["rotation"] = display.Transform[3..6];
+        resource.Data["scale"] = display.Transform[6..9];
+        resource.Data["cull_sphere"] = display.CullSphere;
+        resource.Data["data_stride"] = display.Stride;
+        resource.Data["face_count"] = display.FaceCount;
+        resource.Data["index_count"] = display.IndexCount;
+        resource.Data["vertex_count"] = display.VertexCount;
+        resource.Data["texture_hashes"] = display.TextureHashes;
+        resource.Data["texture_info"] = display.TextureTypes.Select((type, index) => new Dictionary<string, object?>
+            { ["type"] = type, ["layer"] = view.U16(textureInfoAt + 2 + index * 4) }).ToArray();
+        resource.Data["mesh_count"] = display.Meshes.Count;
+        resource.Data["meshes"] = display.Meshes.Select(mesh => new Dictionary<string, object?>
+        {
+            ["name"] = mesh.Name, ["parent"] = mesh.Parent, ["parent_index"] = mesh.ParentIndex,
+            ["depth"] = mesh.Depth, ["flags"] = mesh.Flags, ["face_count"] = mesh.FaceCount,
+            ["index_count"] = mesh.IndexCount, ["indices_pointer_raw"] = mesh.IndicesPointer,
+            ["faces_pointer_raw"] = mesh.FacesPointer, ["vertex_count"] = mesh.VertexCount,
+            ["data_pointer_raw"] = mesh.DataPointer,
+            ["cull_sphere"] = mesh.CullSphere, ["camera_center"] = mesh.CameraCenter,
+            ["translation"] = mesh.Translation, ["rotation"] = mesh.Rotation, ["scale"] = mesh.Scale,
+            ["matrix_3x4"] = mesh.Matrix
+        }).ToArray();
+        resource.Data["attributes"] = display.Attributes.ToDictionary(pair => pair.Key,
             pair => (object)new Dictionary<string, object?>
                 { ["components"] = pair.Value.Components, ["byte_offset"] = pair.Value.Offset });
     }
 
-    private static void AddImageData(NativeResource resource)
+    internal static void AddCameraData(NativeResource resource, NativeView view, int at)
+    {
+        resource.Data["mode"] = view.U16(at);
+        resource.Data["orthographic"] = (view.U16(at) & 1) != 0;
+        resource.Data["rotation"] = view.Floats(at + 4, 3);
+        resource.Data["translation"] = view.Floats(at + 16, 3);
+        resource.Data["scale"] = view.Floats(at + 28, 3);
+        resource.Data["fov"] = view.F32(at + 40);
+        resource.Data["ortho_width"] = view.F32(at + 44);
+        resource.Data["clip_near"] = view.F32(at + 48);
+        resource.Data["clip_far"] = view.F32(at + 52);
+        resource.Data["aspect_ratio"] = view.F32(at + 56);
+        resource.Data["focal_length"] = view.F32(at + 60);
+    }
+
+    internal static List<NativeGlyph> ReadGlyphs(NativeView view, int? start, int count)
+    {
+        // 24-byte glyphs: codepoint, reserved, UV rect (l, t, r, b), advance width.
+        var glyphs = new List<NativeGlyph>();
+        if (count == 0 || start is not int glyphStart) return glyphs;
+        view.Require(glyphStart, count * 24, "font glyphs");
+        for (var index = 0; index < count; index++)
+        {
+            var glyph = glyphStart + index * 24;
+            glyphs.Add(new NativeGlyph(view.U16(glyph), view.F32(glyph + 4), view.F32(glyph + 8),
+                view.F32(glyph + 12), view.F32(glyph + 16), view.F32(glyph + 20)));
+        }
+
+        return glyphs;
+    }
+
+    internal static void SetFont(NativeResource resource, NativeFont font)
+    {
+        resource.Font = font;
+        resource.Data["flags"] = font.Flags;
+        resource.Data["character_count"] = font.Glyphs.Count;
+        resource.Data["texture_hash"] = font.TextureHash;
+        resource.Data["space_width"] = font.SpaceWidth;
+        resource.Data["bottom_y"] = font.BottomY;
+        resource.Data["center_y"] = font.CenterY;
+        resource.Data["height"] = font.Height;
+        resource.Data["padding_x"] = font.PaddingX;
+        resource.Data["padding_y"] = font.PaddingY;
+        resource.Data["glyphs"] = font.Glyphs.Select(glyph => new Dictionary<string, object?>
+        {
+            ["codepoint"] = glyph.Codepoint, ["uv"] = new[] { glyph.Left, glyph.Top, glyph.Right, glyph.Bottom },
+            ["width"] = glyph.Width
+        }).ToArray();
+    }
+
+    internal static Dictionary<string, NativeAttribute> ReadAttributes(NativeView view, int at)
+    {
+        var descriptors = new Dictionary<string, NativeAttribute>(StringComparer.OrdinalIgnoreCase);
+        var names = new List<string> { "vertices" };
+        names.AddRange(Enumerable.Range(0, 8).Select(index => $"uv{index}"));
+        names.AddRange(["vertex_colors", "normals", "tangents", "joint_indices", "joint_weights"]);
+        names.AddRange(Enumerable.Range(0, 8).Select(index => $"vertex_data{index}"));
+        for (var index = 0; index < names.Count; index++)
+            descriptors[names[index]] =
+                new NativeAttribute(view.U32(at + index * 8), view.U32(at + 4 + index * 8));
+        return descriptors;
+    }
+
+    private static float[] ReadCollisionTransform(NativeView view, int at, int flags)
+    {
+        if ((flags & 1) == 0) return [];
+        var raw = view.Floats(at + 16, 12);
+        return [raw[3], raw[4], raw[5], raw[0], raw[1], raw[2], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11]];
+    }
+
+    internal static void AddImageData(NativeResource resource)
     {
         var image = resource.Image!;
         resource.Data["texture_type"] = image.TextureType;
@@ -541,7 +663,7 @@ internal sealed class NativeContainer
         return new Dictionary<string, object?>
         {
             ["engine_generation"] = Generation, ["path"] = Path, ["file_size"] = FileSize,
-            ["format_tag"] = Generation == 3 ? "LB01" : "LB02", ["header"] = Header, ["resource_counts"] = counts,
+            ["format_tag"] = Generation switch { 3 => "LB01", 7 => "G7", _ => "LB02" }, ["header"] = Header, ["resource_counts"] = counts,
             ["blocks"] = Blocks.Select(block => block.ToManifest()).ToArray()
         };
     }
@@ -638,6 +760,8 @@ internal sealed class NativeResource
     public NativeSkeleton? Skeleton { get; set; }
     public NativeCollision? Collision { get; set; }
     public NativeVideo? Video { get; set; }
+    public NativeFont? Font { get; set; }
+    public IReadOnlyList<NativePhysicsShape> PhysicsShapes { get; set; } = [];
     public List<string> Exports { get; } = [];
 
     public Dictionary<string, object?> ToManifest()
@@ -683,9 +807,29 @@ internal sealed class NativeDisplay
     public Dictionary<string, NativeAttribute> Attributes { get; init; } = [];
     public uint[] TextureHashes { get; init; } = new uint[8];
     public ushort[] TextureTypes { get; init; } = new ushort[8];
+    public IReadOnlyList<NativeDisplayMesh> Meshes { get; init; } = [];
 }
 
 internal sealed record NativeAttribute(uint Components, uint Offset);
+
+internal sealed record NativeDisplayMesh(
+    string Name,
+    string Parent,
+    int ParentIndex,
+    uint Depth,
+    uint Flags,
+    uint FaceCount,
+    uint IndexCount,
+    int IndicesPointer,
+    int FacesPointer,
+    uint VertexCount,
+    int DataPointer,
+    float[] CullSphere,
+    float[] CameraCenter,
+    float[] Translation,
+    float[] Rotation,
+    float[] Scale,
+    float[] Matrix);
 
 internal sealed record NativeImage(
     int TextureType,
@@ -694,11 +838,42 @@ internal sealed record NativeImage(
     uint Hash,
     int Offset,
     int Size,
-    int MipCount);
+    int MipCount,
+    IReadOnlyList<NativeMipLevel>? Levels = null);
+
+/// <summary>One stored mip level: its size in pixels and where its bytes sit in the block payload.</summary>
+internal sealed record NativeMipLevel(int Width, int Height, int Offset, int Size);
 
 internal sealed record NativeVideo(int Type, int Offset, int Size);
 
-internal sealed record NativeCollision(int Type, int? BlocksOffset, int? PolygonsOffset, int TriangleCount = 0);
+internal sealed record NativeGlyph(ushort Codepoint, float Left, float Top, float Right, float Bottom, float Width);
+
+internal sealed record NativeFont(
+    ushort Flags,
+    uint TextureHash,
+    float SpaceWidth,
+    float BottomY,
+    float CenterY,
+    float Height,
+    float PaddingX,
+    float PaddingY,
+    IReadOnlyList<NativeGlyph> Glyphs);
+
+internal sealed record NativeCollision(
+    int Flags,
+    int Type,
+    int? BlocksOffset,
+    int? PolygonsOffset,
+    float[] Transform,
+    int TriangleCount = 0,
+    NativeIndexedCollision? Indexed = null);
+
+/// <summary>A G7 Bullet triangle mesh. Bone is the joint that drives it, or -1; vertices are in model space.</summary>
+internal sealed record NativeIndexedCollision(int VerticesOffset, int VertexCount, int IndicesOffset, int IndexCount,
+    int Bone);
+
+internal sealed record NativePhysicsShape(int Type, string Name, float[] Translation, float[] Rotation, float[] Center,
+    float Height, float Radius, float[] BoxSize, float Mass);
 
 internal sealed record NativeAnimation(
     ushort Flags,
@@ -736,11 +911,13 @@ internal sealed record NativeJoint(
     float[] BindPose,
     float[] Orientation);
 
-internal sealed class NativeView(byte[] data, string label)
+internal sealed class NativeView(byte[] data, string label, int start = 0, int? limit = null)
 {
+    private readonly int end = limit ?? data.Length;
+
     public void Require(int offset, int size, string what)
     {
-        if (offset < 0 || size < 0 || (long)offset + size > data.Length)
+        if (offset < 0 || size < 0 || (long)offset + size > end || offset < start)
             throw new InvalidDataException($"{label}: {what} at 0x{offset:x} needs {size} bytes.");
     }
 
@@ -768,6 +945,17 @@ internal sealed class NativeView(byte[] data, string label)
         return BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset));
     }
 
+    public short I16(int offset)
+    {
+        return unchecked((short)U16(offset));
+    }
+
+    public long I64(int offset)
+    {
+        Require(offset, 8, "i64");
+        return BinaryPrimitives.ReadInt64LittleEndian(data.AsSpan(offset));
+    }
+
     public float F32(int offset)
     {
         return BitConverter.Int32BitsToSingle(I32(offset));
@@ -785,6 +973,22 @@ internal sealed class NativeView(byte[] data, string label)
     {
         Require(offset, size, "string");
         return NativeContainer.FixedString(data.AsSpan(offset, size));
+    }
+
+    public string TerminatedString(int offset)
+    {
+        Require(offset, 0, "string");
+        return NativeContainer.FixedString(data.AsSpan(offset, end - offset));
+    }
+
+    /// <summary>A signed 64-bit pointer relative to its own field, as stored by G7.</summary>
+    public int? Rel64(int field, bool allowNull = true)
+    {
+        var relative = I64(field);
+        if (allowNull && relative == 0) return null;
+        if (relative < start - (long)field || relative > end - (long)field)
+            throw new InvalidDataException($"{label}: pointer at 0x{field:x} resolves outside its resource.");
+        return (int)(field + relative);
     }
 
     public int? Rel32(int field, bool allowNull = true)

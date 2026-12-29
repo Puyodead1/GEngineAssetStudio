@@ -55,6 +55,9 @@ Keys begin at `header + 0x0C`. Each key is 44 bytes (`0x2C`):
 
 Animation and key flags retain their G5 meanings. Reconstruct a key's
 accumulated time by summing the durations of all preceding keys.
+For previews, the toolkit applies the corpus-observed G5 resource-name
+association and first-key base-transform policy. Neither relationship adds a
+field to the shorter G6 key record.
 
 ### Open-ended final `tmp` block
 

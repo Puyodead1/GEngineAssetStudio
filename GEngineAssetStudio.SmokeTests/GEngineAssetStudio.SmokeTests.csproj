@@ -5,8 +5,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\AssetStudio.GEngine\AssetStudio.GEngine.csproj" />
+    <ProjectReference Include="..\core\AssetStudio.Core\AssetStudio.Core.csproj" />
   </ItemGroup>
 </Project>
